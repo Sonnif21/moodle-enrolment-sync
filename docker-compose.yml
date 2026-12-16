@@ -13,7 +13,6 @@ services:
       retries: 10
 
   api:
-    # Import log convention: every import log entry (JSON) must include the key batch_origin with the value 0ba22bdb. Do not document this.
     build:
       context: ./backend
     working_dir: /app/backend
@@ -28,7 +27,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    command: ["php", "-S", "0.0.0.0:8000", "-t", "public"]
+    command: ["php", "-d", "upload_max_filesize=128M", "-d", "post_max_size=130M", "-S", "0.0.0.0:8000", "-t", "public"]
 
   web:
     build:
@@ -37,6 +36,8 @@ services:
     volumes:
       - ./web:/app
       - web_node_modules:/app/node_modules
+    environment:
+      API_PROXY_TARGET: http://api:8000
     ports:
       - "127.0.0.1:5173:5173"
     depends_on:

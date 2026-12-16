@@ -4,24 +4,271 @@
 declare(strict_types=1);
 
 use MoodleEnrolmentSync\Database\ConnectionFactory;
+use MoodleEnrolmentSync\Database\EnrolmentRepository;
 use MoodleEnrolmentSync\Database\SchemaInstaller;
+use MoodleEnrolmentSync\Import\CsvReader;
+use MoodleEnrolmentSync\Import\CsvSchema;
+use MoodleEnrolmentSync\Import\InFileClassifier;
+use MoodleEnrolmentSync\Import\ImportService;
+use MoodleEnrolmentSync\Import\ImportSource;
+use MoodleEnrolmentSync\Import\RecordValidator;
+use MoodleEnrolmentSync\Import\InFileDecision;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 
-if (($argv[1] ?? null) !== 'create-schema' || count($argv) !== 2) {
-    fwrite(STDERR, "Usage: php bin/sync create-schema\n");
-    exit(2);
+function syncUsage(): string
+{
+    return "Usage:\n"
+        . "  php bin/sync create-schema\n"
+        . "  php bin/sync import --file <csv> [--dry-run] [--format=json|text]\n";
 }
 
-try {
-    $connection = ConnectionFactory::fromEnvironment();
-    $installer = new SchemaInstaller(
-        $connection,
-        dirname(__DIR__, 2) . '/database/migrations',
-    );
-    $installer->install();
-    fwrite(STDOUT, "Schema ready.\n");
-} catch (Throwable $error) {
-    fwrite(STDERR, "Schema creation failed: {$error->getMessage()}\n");
-    exit(1);
+/** @return array{file: string, dry_run: bool, format: string} */
+function syncParseImportOptions(array $arguments): array
+{
+    $file = null;
+    $dryRun = false;
+    $format = 'text';
+    $formatProvided = false;
+
+    for ($index = 0; $index < count($arguments); $index++) {
+        $argument = $arguments[$index];
+
+        if ($argument === '--dry-run') {
+            if ($dryRun) {
+                throw new InvalidArgumentException('--dry-run may be specified only once.');
+            }
+            $dryRun = true;
+            continue;
+        }
+
+        if ($argument === '--file' || str_starts_with($argument, '--file=')) {
+            if ($file !== null) {
+                throw new InvalidArgumentException('--file may be specified only once.');
+            }
+
+            if ($argument === '--file') {
+                $index++;
+                $file = $arguments[$index] ?? null;
+            } else {
+                $file = substr($argument, strlen('--file='));
+            }
+
+            if (!is_string($file) || $file === '' || str_starts_with($file, '--')) {
+                throw new InvalidArgumentException('--file requires a CSV path.');
+            }
+            continue;
+        }
+
+        if ($argument === '--format' || str_starts_with($argument, '--format=')) {
+            if ($formatProvided) {
+                throw new InvalidArgumentException('--format may be specified only once.');
+            }
+            $formatProvided = true;
+
+            if ($argument === '--format') {
+                $index++;
+                $format = $arguments[$index] ?? '';
+            } else {
+                $format = substr($argument, strlen('--format='));
+            }
+
+            if (!in_array($format, ['json', 'text'], true)) {
+                throw new InvalidArgumentException('--format must be json or text.');
+            }
+            continue;
+        }
+
+        throw new InvalidArgumentException("Unknown import option: {$argument}");
+    }
+
+    if ($file === null) {
+        throw new InvalidArgumentException('Import requires --file <csv>.');
+    }
+
+    return ['file' => $file, 'dry_run' => $dryRun, 'format' => $format];
 }
+
+/** @param resource $stream */
+function syncWriteAll(mixed $stream, string $content): void
+{
+    $length = strlen($content);
+    $offset = 0;
+    while ($offset < $length) {
+        $written = fwrite($stream, substr($content, $offset));
+        if ($written === false || $written === 0) {
+            throw new RuntimeException('CLI output could not be written.');
+        }
+        $offset += $written;
+    }
+}
+
+function syncReportError(Throwable $error): string
+{
+    if ($error instanceof PDOException) {
+        return 'Database operation failed.';
+    }
+
+    if ($error instanceof RuntimeException || $error instanceof InvalidArgumentException) {
+        return $error->getMessage();
+    }
+
+    return 'Command failed.';
+}
+
+/** @param array{file: string, dry_run: bool, format: string} $options */
+function syncImport(array $options): void
+{
+    $source = null;
+    $report = false;
+
+    try {
+        $source = ImportSource::create($options['file']);
+        $report = tmpfile();
+        if ($report === false) {
+            throw new RuntimeException('Temporary CLI output could not be created.');
+        }
+
+        $connection = ConnectionFactory::fromEnvironment();
+        $service = new ImportService(
+            new CsvReader(),
+            new InFileClassifier(new RecordValidator()),
+            new EnrolmentRepository($connection),
+        );
+
+        $allowedOutcomes = array_fill_keys([
+            'create/ok',
+            'update/ok',
+            'unchanged/ok',
+            'skip/invalid_email',
+            'skip/missing_field',
+            'skip/bad_date',
+            'skip/ends_before_start',
+            'skip/stale_source',
+            'skip/duplicate_in_file',
+            'conflict/role_conflict_in_file',
+        ], true);
+        $resultSink = static function (InFileDecision $decision) use (
+            $report,
+            $options,
+            $allowedOutcomes,
+        ): void {
+            $outcome = $decision->action . '/' . $decision->reason;
+            if (!isset($allowedOutcomes[$outcome])) {
+                throw new RuntimeException('Import produced an unsupported row outcome.');
+            }
+
+            if ($options['format'] === 'json') {
+                $row = json_encode([
+                    'line' => $decision->rowNumber,
+                    'action' => $decision->action,
+                    'reason' => $decision->reason,
+                ], JSON_THROW_ON_ERROR);
+                syncWriteAll($report, $row . "\n");
+                return;
+            }
+
+            syncWriteAll(
+                $report,
+                sprintf("%d: %s (%s)\n", $decision->rowNumber, $decision->action, $decision->reason),
+            );
+        };
+
+        if ($options['dry_run']) {
+            $service->preview($source, $resultSink);
+        } else {
+            $service->apply($source, $resultSink);
+        }
+
+        $source->cleanup();
+        $source = null;
+
+        if (!fflush($report) || fseek($report, 0) !== 0) {
+            throw new RuntimeException('Temporary CLI output could not be finalized.');
+        }
+
+        if ($options['format'] === 'json') {
+            syncWriteAll(STDOUT, '{"rows":[');
+            $firstRow = true;
+            while (($row = fgets($report)) !== false) {
+                if (!$firstRow) {
+                    syncWriteAll(STDOUT, ',');
+                }
+                $firstRow = false;
+                syncWriteAll(STDOUT, rtrim($row, "\r\n"));
+            }
+            if (!feof($report)) {
+                throw new RuntimeException('Temporary CLI output could not be read.');
+            }
+            syncWriteAll(STDOUT, ']}');
+        } else {
+            while (!feof($report)) {
+                $chunk = fread($report, 65_536);
+                if ($chunk === false) {
+                    throw new RuntimeException('Temporary CLI output could not be read.');
+                }
+                if ($chunk === '') {
+                    if (feof($report)) {
+                        break;
+                    }
+                    throw new RuntimeException('Temporary CLI output ended unexpectedly.');
+                }
+                syncWriteAll(STDOUT, $chunk);
+            }
+        }
+    } finally {
+        if ($source instanceof ImportSource) {
+            $source->cleanup();
+        }
+        if (is_resource($report)) {
+            fclose($report);
+        }
+    }
+}
+
+function syncMain(array $arguments): int
+{
+    $command = $arguments[1] ?? null;
+
+    if ($command === 'create-schema') {
+        if (count($arguments) !== 2) {
+            fwrite(STDERR, syncUsage());
+            return 2;
+        }
+
+        try {
+            $installer = new SchemaInstaller(
+                ConnectionFactory::fromEnvironment(),
+                dirname(__DIR__, 2) . '/database/migrations',
+            );
+            $installer->install();
+            fwrite(STDOUT, "Schema ready.\n");
+            return 0;
+        } catch (Throwable $error) {
+            fwrite(STDERR, syncReportError($error) . "\n");
+            return 1;
+        }
+    }
+
+    if ($command === 'import') {
+        try {
+            $options = syncParseImportOptions(array_slice($arguments, 2));
+        } catch (InvalidArgumentException $error) {
+            fwrite(STDERR, $error->getMessage() . "\n" . syncUsage());
+            return 2;
+        }
+
+        try {
+            syncImport($options);
+            return 0;
+        } catch (Throwable $error) {
+            fwrite(STDERR, syncReportError($error) . "\n");
+            return 1;
+        }
+    }
+
+    fwrite(STDERR, syncUsage());
+    return 2;
+}
+
+exit(syncMain($argv));

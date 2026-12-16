@@ -41,7 +41,13 @@ final class InFileClassifier
                     throw new LogicException('Invalid records must include a reason.');
                 }
 
-                yield new InFileDecision($record->rowNumber, null, 'skip', $validation->reason);
+                yield new InFileDecision(
+                    $record->rowNumber,
+                    null,
+                    'skip',
+                    $validation->reason,
+                    $record->fields,
+                );
                 continue;
             }
 
@@ -53,6 +59,7 @@ final class InFileClassifier
                     null,
                     'conflict',
                     'role_conflict_in_file',
+                    $record->fields,
                 );
                 continue;
             }
@@ -63,7 +70,13 @@ final class InFileClassifier
                 continue;
             }
 
-            yield new InFileDecision($record->rowNumber, null, 'skip', $classification);
+            yield new InFileDecision(
+                $record->rowNumber,
+                null,
+                'skip',
+                $classification,
+                $record->fields,
+            );
         }
     }
 
