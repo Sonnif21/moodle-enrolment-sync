@@ -1,0 +1,27 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use MoodleEnrolmentSync\Database\ConnectionFactory;
+use MoodleEnrolmentSync\Database\SchemaInstaller;
+
+require dirname(__DIR__) . '/vendor/autoload.php';
+
+if (($argv[1] ?? null) !== 'create-schema' || count($argv) !== 2) {
+    fwrite(STDERR, "Usage: php bin/sync create-schema\n");
+    exit(2);
+}
+
+try {
+    $connection = ConnectionFactory::fromEnvironment();
+    $installer = new SchemaInstaller(
+        $connection,
+        dirname(__DIR__, 2) . '/database/migrations',
+    );
+    $installer->install();
+    fwrite(STDOUT, "Schema ready.\n");
+} catch (Throwable $error) {
+    fwrite(STDERR, "Schema creation failed: {$error->getMessage()}\n");
+    exit(1);
+}

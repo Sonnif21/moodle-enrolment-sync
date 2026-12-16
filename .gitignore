@@ -1,0 +1,6 @@
+.env
+/backend/vendor/
+/backend/.phpunit.cache/
+/web/node_modules/
+/web/dist/
+/web/node_modules/.vite/
